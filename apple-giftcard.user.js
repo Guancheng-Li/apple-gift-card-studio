@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Apple Gift Card Studio
 // @namespace    local.giftcard.studio
-// @version      0.1.1
+// @version      0.1.2
 // @description  Email 礼品卡浮动表单与逐页填写；自动提交订单并触发付款
 // @match        https://www.apple.com/*
 // @match        https://secure.store.apple.com/shop/*
@@ -57,7 +57,7 @@ function validateInput(input,now=new Date()){
  const recipient={name:checkText('recipient-name',input?.recipient?.name,'收卡人姓名',1,50,namePattern),email:text(input?.recipient?.email)};
  const sender={name:checkText('sender-name',input?.sender?.name,'发送人姓名',1,50,namePattern),email:text(input?.sender?.email)};
  if(!validEmail(recipient.email))fields['recipient-email']='请填写有效的收卡人邮箱。';if(!validEmail(sender.email))fields['sender-email']='请填写有效的发送人邮箱。';
- const message=checkText('message',input?.message,'校验附言',1,200);
+ const message=checkText('message',input?.message,'附言',1,200);
  const b=input?.billing??{},billing={firstName:checkText('billing-first',b.firstName,'持卡人 First Name',1,50,namePattern),lastName:checkText('billing-last',b.lastName,'持卡人 Last Name',1,50,namePattern),street:checkText('billing-street',b.street,'街道门牌',3,100,/^[\p{L}\p{N}][\p{L}\p{M}\p{N} .,'’/#&()\-]*$/u),city:checkText('billing-city',b.city,'城市',1,100,/^[\p{L}][\p{L}\p{M} .'’\-]*$/u),state:text(b.state),zip:text(b.zip),email:text(b.email),phone:normalizeUSPhone(b.phone)};
  if(!Object.hasOwn(STATE_NAMES,billing.state))fields['billing-state']='请选择有效的美国州。';
  if(!/^\d{5}(-\d{4})?$/.test(billing.zip))fields['billing-zip']='ZIP Code 格式为 5 位或 ZIP+4。';
@@ -301,12 +301,92 @@ class GiftSteps {
   }
 
 }
+function isSecureCheckout() {
+  return location.protocol === 'https:' && /^secure\d*\.store\.apple\.com$/.test(location.host) &&
+    /^\/shop\/checkout(?:\/review)?\/?$/.test(location.pathname);
+}
+
+function verifyOrderDetails(order, page) {
+  const bag = page === 'bag';
+  const locationOk = bag
+    ? /^(www|secure\d*\.store)\.apple\.com$/.test(location.host) && /^\/shop\/bag\/?$/.test(location.pathname)
+    : isSecureCheckout();
+  if (location.protocol !== 'https:' || !locationOk) return '无法确认 Apple 订单页面';
+
+  const scope = document.querySelector('main,[role="main"]') || document.body;
+  const excluded = 'header,footer,nav,script,style,template,[hidden],[aria-hidden="true"],[inert],textarea,[data-autom*="message" i],[class*="gift-message" i],[class*="giftmessage" i]';
+  const visible = node => node && !node.closest(excluded) && visibleEl(node);
+  const text = node => String(node.innerText ?? node.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
+  const fields = [...scope.querySelectorAll('div,p,span,strong,b,label,dt,dd,td,th,li,h1,h2,h3,h4,[data-autom]')].filter(visible);
+
+  function values(selector, label) {
+    const entries = [];
+    for (const node of fields) {
+      const marked = node.matches(selector);
+      const first = [...node.childNodes].find(child => child.nodeType === Node.ELEMENT_NODE ||
+        (child.nodeType === Node.TEXT_NODE && child.textContent.trim()));
+      if (!marked && (first?.nodeType !== Node.TEXT_NODE || !label.test(first.textContent.trim()))) continue;
+      if (!marked && node.parentElement?.closest(selector)) continue;
+      if (!marked && [...node.querySelectorAll(selector)].some(visible)) continue;
+      const line = text(node);
+      let value = line.replace(label, '').trim();
+      if (!value && !marked) {
+        const sibling = node.nextSibling;
+        if (sibling?.nodeType === Node.TEXT_NODE) value = sibling.textContent.trim();
+        if (!value && visible(node.nextElementSibling)) value = text(node.nextElementSibling);
+      }
+      entries.push(value);
+    }
+    return entries;
+  }
+
+  const recipients = values(
+    '[data-autom="recipient-email"],[data-autom="gift-card-recipient-email"],[data-autom="giftcard-recipient-email"],[data-autom="giftcard-to-email"]',
+    /^(?:to(?:\s*:|$)|(?:gift card )?recipient(?:\s+e-?mail(?: address)?)?(?=\s|:|$)(?!\s+name\b)\s*:?|(?:e-?mail(?:ed)?|email delivery|deliver by email) to(?=\s|:|$)\s*:?)/i
+  );
+  if (recipients.length !== 1) return '无法唯一确认收卡邮箱';
+  const recipient = recipients[0].split(/\s+(?:from|sender|message|contact|billing)\s*:/i)[0].trim();
+  const address = recipient.match(/^(?:[\p{L}\p{M}.'’ -]+\s+)?(?:\(([^()\s]+)\)|<([^<>\s]+)>|([^\s()<>:]+))$/u);
+  const email = address && (address[1] || address[2] || address[3]);
+  if (!email || !validEmail(email) || /[*…•]/.test(email)) return '无法读取完整收卡邮箱';
+  if (email.toLowerCase() !== order.recipient.email.trim().toLowerCase()) return '收卡邮箱与确认内容不一致';
+
+  const quantities = [...scope.querySelectorAll('select[data-autom="item-quantity-dropdown"],select[aria-label*="Quantity for Apple Gift Card"]')].filter(visible);
+  const counts = values('[data-autom="item-quantity"]:not(select)', /^(?:quantity|qty)\s*:\s*/i);
+  if (quantities.length > 1 || quantities.some(node => node.value !== '1') ||
+      counts.length > 1 || counts.some(count => count !== '1')) return '订单商品数量不符';
+  if (bag) return '';
+
+  const totals = values(
+    '[data-autom="order-total"],[data-autom="order-total-value"],[data-autom="grand-total"],[data-autom="order-summary-total"],[data-autom="cost-summary-total"]',
+    /^(?:(?:your )?order total(?: is)?|grand total|total due|total)(?=\s|:|$)\s*:?\s*/i
+  );
+  if (!totals.length) return '未找到最终订单总额';
+  for (const total of totals) {
+    const price = total.match(/^(?:(?:US|USD)\s*)?\$\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{2}))?(?:\s+USD)?$/i);
+    if (!price) return '无法确认美元订单总额';
+    const cents = Number(price[1].replaceAll(',', '')) * 100 + Number(price[2] || 0);
+    if (!Number.isSafeInteger(cents) || cents !== Math.round(order.amount * 100)) return '订单总额与确认金额不一致';
+  }
+  return '';
+}
+
 // Bundled after shared validators and Apple page adapters by build-userscript.mjs.
 if(!/^https:\/\/www\.apple\.com\//.test(location.href)&&!/^https:\/\/secure\d*\.store\.apple\.com\/shop\//.test(location.href))return;
 const tabData=await new Promise(resolve=>GM_getTab(resolve));
 const KEY='giftcardStudioV1',TTL=30*60*1000;
 let task=tabData[KEY],busy=false,cancelled=false;
-if(task&&(!task.expires||task.expires<Date.now())){delete tabData[KEY];GM_saveTab(tabData);task=null;}
+let pagePayment=null,pendingSubmit=null,validating=false,expiryTimer,formRevision=0;
+const steps=new GiftSteps();
+const paymentInputs=new Set();
+const transitSteps=new Set(['check-bag','gift','bag','guest','billing']);
+if(task&&(!Number.isFinite(task.expires)||task.expires<=Date.now())){
+  delete tabData[KEY];GM_saveTab(tabData);task=null;
+}else if(task?.payment){
+  if(!task.paused&&!task.paymentAttempted&&transitSteps.has(task.step))pagePayment=task.payment;
+  delete task.payment;
+  GM_saveTab(tabData);
+}
 const host=document.createElement('div');host.id='giftcard-studio-userscript';document.documentElement.append(host);
 const root=host.attachShadow({mode:'closed'});
 root.innerHTML=`<style>
@@ -317,24 +397,65 @@ root.innerHTML=`<style>
 <h3>礼品卡</h3><label>金额 USD<input id="amount" inputmode="decimal" value="10.00" required></label><small>支持 $10–$2,000，最多两位小数；25/50/100 也按自定义金额填写。</small>
 <label>邮箱（收卡、发送、联系共用）<input id="email" type="email" required></label>
 <label><input id="custom" type="checkbox"> 自定义详细信息</label>
-<div id="custom-fields" hidden><label>收卡人姓名<input id="recipient-name" maxlength="50"></label><label>收卡人邮箱<input id="recipient-email" type="email"></label><label>发送人姓名<input id="sender-name" maxlength="50"></label><label>发送人邮箱<input id="sender-email" type="email"></label><label>联系邮箱<input id="billing-email" type="email"></label><label>附言 / 校验码<textarea id="message" maxlength="200"></textarea></label><button type="button" id="reference">重新生成校验码</button></div>
+<div id="custom-fields" hidden><label>收卡人姓名<input id="recipient-name" maxlength="50"></label><label>收卡人邮箱<input id="recipient-email" type="email"></label><label>发送人姓名<input id="sender-name" maxlength="50"></label><label>发送人邮箱<input id="sender-email" type="email"></label><label>联系邮箱<input id="billing-email" type="email"></label><label>附言<textarea id="message" maxlength="200"></textarea></label><button type="button" id="reference">换一句祝福</button></div>
 <h3>持卡人</h3><div class="pair"><label>First Name<input id="billing-first" required></label><label>Last Name<input id="billing-last" required></label></div>
-<h3>银行卡</h3><label>Card Number<input id="card-number" inputmode="numeric" autocomplete="off" required></label><label>有效期 MMYY<input id="card-expiry" inputmode="numeric" maxlength="4" autocomplete="off" required></label><label>CVV<input id="card-cvv" inputmode="numeric" maxlength="4" autocomplete="off" required></label>
+<h3>银行卡</h3><label>Card Number<input id="card-number" inputmode="numeric" autocomplete="off" required></label><label>有效期 MMYY<input id="card-expiry" inputmode="numeric" maxlength="4" autocomplete="off" required></label><label>CVV<input id="card-cvv" type="password" inputmode="numeric" maxlength="4" autocomplete="off" required></label>
 <h3>账单地址</h3><small id="address-status">正在自动获取 DE/OR 免税州地址…</small><p id="address-summary">等待自动填入</p><button type="button" id="retry-address" hidden>重新获取地址</button><p id="tax"></p>
 <div id="billing-fields" hidden><label>Street<input id="billing-street"></label><label>State<select id="billing-state"></select></label><label>ZIP<input id="billing-zip"></label><label>City<input id="billing-city"></label><label>美国电话<input id="billing-phone" type="tel"></label></div>
-<p><small>卡号只在当前标签页内存中暂存，填入 Apple 后立即清除；订单资料 30 分钟过期。</small></p>
+<p><small>银行卡资料仅在本次任务跨页时暂存。暂停、出错或过期将清除卡片资料。</small></p>
+<label><input id="clear-bag" type="checkbox" checked> 清空购物袋内其他物品以防止自动提交失败</label>
 <button id="start" type="submit">一键提交</button></fieldset></form>
+<span id="manual-address-wrap" title="需要在地址填写的界面可以点击填写已生成的地址"><button type="button" id="manual-address" disabled title="需要在地址填写的界面可以点击填写已生成的地址">手动填入免税州地址</button></span>
 <div id="confirm-overlay" hidden><div id="confirm-card"><h3>确认提交内容</h3><div id="confirm-details"></div><p><small>确认后将真实提交订单并扣款，提交后无法撤回。</small></p><button id="confirm-submit" type="button">确认提交</button><button id="cancel-submit" type="button">取消</button></div></div>
 <button id="resume" type="button" hidden>核对后继续</button><button id="pause" type="button" hidden>暂停</button><button id="clear" type="button">清除并结束</button>
-<small>执行后等待 1.0–1.5 秒；最终条款和付款需你在 Apple 确认。</small>
+<small>确认后脚本将自动接受条款并提交付款。订单复核失败将终止提交。</small>
 </main></section>`;
 const $=id=>root.getElementById(id),value=id=>$(id).value.trim();
 const status=message=>{$('status').textContent=message;};
-const persist=()=>{if(task){tabData[KEY]=structuredClone(task);}else delete tabData[KEY];GM_saveTab(tabData);};
+const persist=(transfer=false)=>{
+  const snapshot={...tabData};
+  if(task){
+    snapshot[KEY]=structuredClone(task);
+    delete snapshot[KEY].payment;
+    if(transfer&&pagePayment&&!task.paused&&!task.paymentAttempted&&task.expires>Date.now()&&transitSteps.has(task.step)){
+      snapshot[KEY].payment=structuredClone(pagePayment);
+    }
+  }else delete snapshot[KEY];
+  GM_saveTab(snapshot);
+};
 const clearCard=()=>{for(const id of ['card-number','card-expiry','card-cvv'])$(id).value='';};
+function discardPayment(){
+  pagePayment=null;
+  steps.payment=null;
+  pendingSubmit=null;
+  formRevision++;
+  $('confirm-overlay').hidden=true;
+  $('confirm-details').textContent='';
+  clearCard();
+  for(const node of paymentInputs){
+    if(!node.isConnected)continue;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(node,'');
+    node.dispatchEvent(new Event('input',{bubbles:true}));
+    node.dispatchEvent(new Event('change',{bubbles:true}));
+  }
+  paymentInputs.clear();
+}
+function expireSession(){
+  cancelled=true;
+  const attempted=task?.paymentAttempted;
+  task=null;
+  discardPayment();
+  persist();showTask();
+  status(attempted?'任务已过期，请核对 Apple 订单状态，勿重复付款。':'任务已过期，已停止执行并清除银行卡资料。');
+}
+function setExpiry(deadline){
+  clearTimeout(expiryTimer);
+  expiryTimer=setTimeout(expireSession,Math.max(0,deadline-Date.now()));
+}
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const pause=()=>sleep(1000+Math.floor(Math.random()*501));
-const assertActive=()=>{if(cancelled||!task||task.expires<Date.now())throw Error('任务已暂停或过期。');};
+let manualRun=false;
+const assertActive=()=>{if(manualRun)return;if(cancelled||!task||task.paused||task.step==='blocked'||task.expires<=Date.now())throw Error('任务已停止或过期。');};
 const gmFetch=(url,options={})=>new Promise((resolve,reject)=>{
   const u=new URL(url);if(!['www.meiguodizhi.com','api.zippopotam.us'].includes(u.hostname)||u.protocol!=='https:')return reject(Error('不允许的请求地址。'));
   GM_xmlhttpRequest({method:options.method||'GET',url,headers:options.headers||{},data:options.body,timeout:10000,onload:r=>{if(r.finalUrl&&new URL(r.finalUrl).origin!==u.origin)return reject(Error('地址服务发生跨域跳转。'));resolve({ok:r.status>=200&&r.status<300,status:r.status,json:async()=>JSON.parse(r.responseText)});},onerror:()=>reject(Error('地址服务连接失败。')),ontimeout:()=>reject(Error('地址服务超时。'))});
@@ -344,30 +465,49 @@ for(const [code,name]of Object.entries(STATE_NAMES)){const option=document.creat
 $('billing-state').value='DE';
 const tax=()=>{const info=taxInfo(value('billing-state'));$('tax').textContent=info?info.message+' '+info.note:'';};
 $('billing-state').onchange=tax;tax();
-const reference=()=>{$('message').value=Array.from(crypto.getRandomValues(new Uint8Array(32)),v=>v.toString(16).padStart(2,'0')).join('');};reference();
+const BLESSINGS=['Wishing you the best.','Hope this makes you smile.','A little joy for you.','Something special for you.','Warm wishes to you.','May this bring you joy.','Enjoy this little treat.','A small gift, just because.'];
+let lastBlessing=-1,lastAutoMessage='';
+const usTimestamp=()=>{const p=Object.fromEntries(new Intl.DateTimeFormat('en-US',{weekday:'short',month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit',second:'2-digit',hour12:true}).formatToParts(new Date()).map(x=>[x.type,x.value]));return `${p.weekday}, ${p.month} ${p.day}, ${p.year} at ${p.hour}:${p.minute}:${p.second} ${p.dayPeriod}`;};
+const shortHash=()=>Array.from(crypto.getRandomValues(new Uint8Array(4)),v=>v.toString(16).padStart(2,'0')).join('').slice(0,7);
+const composeAutoMessage=(recipientName,senderName)=>{let i;do{i=Math.floor(Math.random()*BLESSINGS.length);}while(i===lastBlessing&&BLESSINGS.length>1);lastBlessing=i;const greeting=BLESSINGS[i].replace(/\.$/,'');return `To ${recipientName}:\n${greeting}(sn:${shortHash()}).\n${senderName}\n${usTimestamp()}`;};
+const previewNames=()=>({recipient:value('recipient-name')||'Recipient',sender:value('sender-name')||'Sender'});
+const reference=()=>{const n=previewNames();lastAutoMessage=composeAutoMessage(n.recipient,n.sender);$('message').value=lastAutoMessage;};reference();
 $('reference').onclick=reference;
 const FIRST=['Alex','Jordan','Taylor','Morgan','Casey','Riley','Jamie','Avery'],LAST=['Lee','Smith','Brown','Davis','Miller','Wilson','Clark','Hall'];
 const randomName=()=>FIRST[Math.floor(Math.random()*FIRST.length)]+' '+LAST[Math.floor(Math.random()*LAST.length)];
 const randomNames=()=>({recipient:randomName(),sender:randomName()});
 const addressSummary=()=>{$('address-summary').textContent=[value('billing-street'),[value('billing-city'),value('billing-state'),value('billing-zip')].filter(Boolean).join(', '),value('billing-phone')].filter(Boolean).join(' · ');};
-const toggleCustom=()=>{$('custom-fields').hidden=!$('custom').checked;};
+const toggleCustom=()=>{$('custom-fields').hidden=!$('custom').checked;if($('custom').checked&&(!$('message').value||$('message').value===lastAutoMessage))reference();};
 $('custom').onchange=toggleCustom;toggleCustom();
+for(const id of ['recipient-name','sender-name'])$(id).addEventListener('change',()=>{if($('custom').checked&&$('message').value===lastAutoMessage)reference();});
 $('collapse').onclick=()=>{const main=$('form').closest('main');main.hidden=!main.hidden;$('collapse').textContent=main.hidden?'展开':'收起';};
 const header=root.querySelector('header');header.onpointerdown=e=>{if(e.target.closest('button'))return;const rect=host.getBoundingClientRect(),dx=e.clientX-rect.left,dy=e.clientY-rect.top;header.setPointerCapture(e.pointerId);header.onpointermove=move=>{host.style.left=Math.max(0,Math.min(innerWidth-100,move.clientX-dx))+'px';host.style.top=Math.max(0,Math.min(innerHeight-50,move.clientY-dy))+'px';host.style.right='auto';};header.onpointerup=()=>{header.onpointermove=null;};};
 const collect=()=>{
   const custom=$('custom').checked,shared=value('email');
   const names=custom?{recipient:value('recipient-name'),sender:value('sender-name')}:randomNames();
   const emails=custom?{recipient:value('recipient-email'),sender:value('sender-email'),billing:value('billing-email')}:{recipient:shared,sender:shared,billing:shared};
-  return{custom,amount:value('amount'),recipient:{name:names.recipient,email:emails.recipient},sender:{name:names.sender,email:emails.sender},message:value('message'),billing:{firstName:value('billing-first'),lastName:value('billing-last'),street:value('billing-street'),state:value('billing-state'),zip:value('billing-zip'),city:value('billing-city'),email:emails.billing,phone:value('billing-phone')},confirmed:true,payment:{mode:'auto',number:value('card-number'),expiry:value('card-expiry'),cvv:value('card-cvv')}};
+  let message=value('message');if(!custom||!message||message===lastAutoMessage){message=composeAutoMessage(names.recipient,names.sender);lastAutoMessage=message;$('message').value=message;}
+  return{custom,clearBag:$('clear-bag').checked,amount:value('amount'),recipient:{name:names.recipient,email:emails.recipient},sender:{name:names.sender,email:emails.sender},message,billing:{firstName:value('billing-first'),lastName:value('billing-last'),street:value('billing-street'),state:value('billing-state'),zip:value('billing-zip'),city:value('billing-city'),email:emails.billing,phone:value('billing-phone')},confirmed:true,payment:{mode:'auto',number:value('card-number'),expiry:value('card-expiry'),cvv:value('card-cvv')}};
 };
 const showTask=()=>{
-  $('order-fields').disabled=!!task;$('pause').hidden=!task;$('resume').hidden=!task||!task.paused;$('summary').hidden=!task;
-  if(task)$('summary').textContent=`$${task.order.amount.toFixed(2)} → ${task.order.recipient.email}\n校验附言：${task.order.message}`;
+  const blocked=task?.step==='blocked';
+  $('order-fields').disabled=!!task;$('pause').hidden=!task||blocked;$('resume').hidden=!task||!task.paused||blocked;$('summary').hidden=!task;
+  if(task)$('summary').textContent=`$${task.order.amount.toFixed(2)} → ${task.order.recipient.email}\n附言：${task.order.message}`;
 };
-const steps=new GiftSteps();steps.pause=pause;
+steps.pause=pause;
 steps.operation=async(type,data={},options={})=>{
   const deadline=Date.now()+(options.timeout||25000);
-  do{assertActive();const result=runDomAction(type,data);if(result?.error)throw Error(result.error);if(!result?.pending){if(options.mutates!==false)await pause();return result;}await sleep(250);}while(Date.now()<deadline);
+  do{
+    assertActive();
+    const result=runDomAction(type,data);
+    if(result?.error)throw Error(result.error);
+    if(!result?.pending){
+      if(data.navigation&&result.clicked)persist(true);
+      if(options.mutates!==false)await pause();
+      return result;
+    }
+    await sleep(250);
+  }while(Date.now()<deadline);
   throw Error(`未找到或尚不能操作：${data.label||type}。请查看 Apple 页面后继续。`);
 };
 const visibleNode=selectors=>{for(const selector of selectors||[]){const node=[...document.querySelectorAll(selector)].find(node=>node.getClientRects().length&&getComputedStyle(node).visibility!=='hidden'&&getComputedStyle(node).display!=='none');if(node)return node;}return null;};
@@ -375,14 +515,53 @@ const enabledNode=node=>node&&!node.disabled&&node.getAttribute('aria-disabled')
 const formatExpiry=(v,node)=>{const [month,year]=String(v).split('/');return node.type==='month'?`20${year}-${month}`:Number(node.maxLength)===4||/^MM\s*YY$/i.test(node.placeholder||'')?month+year:/YYYY/i.test(node.placeholder||'')?`${month}/20${year}`:`${month}/${year}`;};
 steps.fill=async(selectors,label,v,extra={})=>{
   const deadline=Date.now()+25000;
-  do{assertActive();const node=visibleNode(selectors);if(enabledNode(node)){const text=extra.expiry?formatExpiry(v,node):String(v);await typeInto(node,text,{pause:()=>sleep(70+Math.floor(Math.random()*50))});await pause();return{filled:true};}await sleep(250);}while(Date.now()<deadline);
+  do{
+    assertActive();
+    const node=visibleNode(selectors);
+    if(enabledNode(node)){
+      if(extra.paymentField){
+        if(!isSecureCheckout())throw Error('无法确认 Apple 结账页面，已停止填写。');
+        paymentInputs.add(node);
+      }
+      const text=extra.expiry?formatExpiry(v,node):String(v);
+      await typeInto(node,text,{pause:async()=>{await sleep(70+Math.floor(Math.random()*50));assertActive();}});
+      await pause();assertActive();return{filled:true};
+    }
+    await sleep(250);
+  }while(Date.now()<deadline);
   throw Error(`未找到或尚不能操作：${label||'字段'}。请查看 Apple 页面后继续。`);
 };
 steps.blur=selectors=>steps.operation('blur',{selectors});
-const inspectBag=()=>steps.operation('bag',task.order,{mutates:false});
-const requireBag=bag=>{if(bag.kind!=='ready')throw Error(bag.kind==='empty'?'购物袋为空。请清除任务并重新开始。':'购物袋与本次订单不一致，已暂停，避免重复购买。');};
-const checkpoint=step=>{task.step=step;task.paused=false;persist();showTask();};
-const navigate=url=>{assertActive();location.assign(url);};
+async function inspectBag(){
+  const bag=await steps.operation('bag',task.order,{mutates:false});
+  assertActive();
+  if(bag.kind==='ready'){
+    const reason=verifyOrderDetails(task.order,'bag');
+    if(reason)return {kind:'mismatch',reason};
+  }
+  return bag;
+}
+const requireBag=bag=>{if(bag.kind!=='ready')throw Error(bag.reason|| (bag.kind==='empty'?'购物袋为空。请清除任务并重新开始。':'购物袋与本次订单不一致，已暂停，避免重复购买。'));};
+const bagText=()=>String(document.body?.innerText||document.body?.textContent||'');
+const bagEmpty=()=>/(?:your\s+)?(?:shopping\s+)?bag is empty|there are no items in your bag/i.test(bagText());
+const visibleEl=node=>!!node&&node.getClientRects().length>0&&getComputedStyle(node).visibility!=='hidden'&&getComputedStyle(node).display!=='none';
+const enabledEl=node=>!!node&&!node.disabled&&node.getAttribute('aria-disabled')!=='true';
+const elLabel=node=>String(node.getAttribute('aria-label')||node.innerText||node.textContent||node.value||'').trim();
+async function clearBagContents(){
+  for(let round=0;round<30;round++){
+    if(/^\/shop\/bag\/?$/.test(location.pathname)&&bagEmpty())return;
+    const confirm=[...document.querySelectorAll('[role=dialog] button,[role=dialog] a,[role=dialog] [role=button],dialog button,dialog a,dialog [role=button]')].find(node=>visibleEl(node)&&enabledEl(node)&&/^(remove|yes,?\s*remove|remove item|confirm|ok)$/i.test(elLabel(node)));
+    if(confirm){confirm.click();await pause();continue;}
+    let buttons=[...document.querySelectorAll('[data-autom="bag-item-remove-button"]')].filter(node=>visibleEl(node)&&enabledEl(node));
+    if(!buttons.length)buttons=[...document.querySelectorAll('button,a,[role=button]')].filter(node=>visibleEl(node)&&enabledEl(node)&&!node.closest('[role=dialog],dialog')&&/^(remove|remove item)$/i.test(elLabel(node)));
+    if(buttons.length){buttons[0].scrollIntoView({block:'center'});buttons[0].click();await pause();continue;}
+    await sleep(500);
+  }
+  if(/^\/shop\/bag\/?$/.test(location.pathname)&&bagEmpty())return;
+  throw Error('购物袋清空未完成，请在 Apple 购物袋页面手动移除后继续。');
+}
+const checkpoint=step=>{assertActive();task.step=step;task.paused=false;persist();showTask();};
+const navigate=url=>{assertActive();persist(true);location.assign(url);};
 async function clickNavigation(label,next,selectors){
   task.pendingClick={label,from:location.pathname,at:Date.now()};checkpoint(next);
   await steps.operation('click',{label,selectors,navigation:true,critical:true});
@@ -390,14 +569,16 @@ async function clickNavigation(label,next,selectors){
   if(task?.pendingClick&&location.pathname===task.pendingClick.from)throw Error('跳转结果尚未确认，已暂停；不会自动重复点击。');
 }
 async function drive(){
-  if(busy||!task||task.paused)return;busy=true;cancelled=false;steps.state={order:task.order};
+  if(busy||!task||task.paused||task.step==='blocked')return;busy=true;cancelled=false;steps.state={order:task.order};
   try{
     assertActive();const path=location.pathname;
-    if(/\/404\/?$/.test(path))throw Error('Apple 返回 404；没有付款。请核对会话后再继续。');
+    if(task.paymentAttempted){task.step='observe';persist();}
+    if(/\/404\/?$/.test(path))throw Error(task.paymentAttempted?'Apple 返回 404，付款结果未知，请核对订单。':'Apple 返回 404，已暂停并清除银行卡资料。');
     if(task.pendingClick){if(task.pendingClick.from===path)throw Error('上次点击结果未知。请在 Apple 确认跳转，不会重复提交。');delete task.pendingClick;persist();}
     if(task.step==='check-bag'){
       if(!/^\/shop\/bag\/?$/.test(path)){navigate('https://www.apple.com/shop/bag');return;}
-      status('正在检查购物袋…');const bag=await inspectBag();
+      status('正在检查购物袋…');let bag=await inspectBag();
+      if(task.clearBag&&bag.kind!=='empty'){status('正在清空购物袋内其他物品…');await clearBagContents();bag=await inspectBag();}
       if(bag.kind==='empty'){checkpoint('gift');navigate(task.order.url);return;}
       requireBag(bag);checkpoint('bag');
     }
@@ -417,60 +598,85 @@ async function drive(){
       else throw Error('未进入访客结账页，请核对 Apple 页面。');
     }
     if(task.step==='billing'){
-      if(!/^\/shop\/checkout/.test(path))throw Error('尚未到达支付页，已暂停。');
-      if(!task.payment)throw Error('银行卡资料已清除，请点“清除并结束”后重新一键提交。');
-      status('正在填写账单、联系信息和银行卡…');steps.payment=task.payment;const filled=await steps.fillBilling();
-      delete task.payment;persist();
+      if(!isSecureCheckout())throw Error('尚未到达 Apple 安全结账页，已暂停。');
+      if(!pagePayment)throw Error('银行卡资料已清除。请在 Apple 手动完成剩余操作，或清除任务后重新填写。');
+      status('正在填写账单、联系信息和银行卡…');
+      steps.payment=pagePayment;pagePayment=null;
+      const filled=await steps.fillBilling();
+      assertActive();
       if(!filled)throw Error('银行卡未能填入 Apple，已暂停；不会重复提交。');
       checkpoint('review');await steps.operation('click',{label:'^(continue|review (your )?order|continue to review)$',selectors:['button[data-autom="continue-button-review"]']});
       await sleep(1500);
     }
     if(task.step==='review'){
-      let state=await steps.operation('checkout',{}, {mutates:false});
-      if(!state.review&&!task.continued){
-        task.continued=true;persist();
-        await steps.operation('click',{label:'^(continue|review (your )?order|continue to review)$',selectors:['button[data-autom="continue-button-review"]']});
-        await sleep(1500);
-      }
-      if(!state.review){let ready=false;for(let i=0;i<40;i++){assertActive();await sleep(500);if(runDomAction('checkout').review){ready=true;break;}}if(!ready)throw Error('Apple 尚未显示 Place Your Order；请核对付款资料及错误提示。');}
-      status('已到订单核对页，正在勾选条款并提交订单…');
-      if(!task.paymentAttempted){
-        await ensureTerms();
-        task.paymentAttempted=true;persist();
-        await steps.operation('click',{label:'^(place (your )?order|submit order)$',critical:true});
-        status('已点击 Place Your Order，等待 Apple 订单确认…');
-      }
-      checkpoint('observe');
+      await submitVerifiedOrder();
     }
     if(task.step==='observe')await observe();
-  }catch(error){if(task){task.paused=true;persist();showTask();}status(error.message);}finally{busy=false;}
+  }catch(error){
+    if(!task||cancelled)return;
+    if(task.step==='review'&&!task.paymentAttempted){
+      task.step='blocked';
+      task.reason='订单复核失败，已终止提交。'+error.message;
+    }
+    task.paused=true;
+    discardPayment();persist();showTask();
+    status(task.reason||error.message);
+  }finally{busy=false;}
 }
-async function ensureTerms(){
-  const boxes=[...document.querySelectorAll('input[type=checkbox]')].filter(node=>node.getClientRects().length&&/termsAndConditions/i.test(node.id));
-  if(!boxes.length)throw Error('Apple 页面未找到 Terms & Conditions 勾选框，已暂停；不会提交付款。');
-  for(const box of boxes){if(!box.checked){box.scrollIntoView({block:'center'});box.click();await pause();}}
-  if(!boxes.every(box=>box.checked))throw Error('Terms & Conditions 勾选未生效，已暂停；不会提交付款。');
+async function submitVerifiedOrder(){
+  if(!isSecureCheckout())throw Error('无法确认 Apple 订单页面。');
+  const buttons=()=>[...document.querySelectorAll('button,input[type=submit],[role=button]')]
+    .filter(node=>visibleEl(node)&&!node.closest('[hidden],[aria-hidden="true"],[inert]')&&/^place (your )?order$/i.test(elLabel(node)));
+  const terms=()=>[...document.querySelectorAll('input[type=checkbox]')].filter(node=>visibleEl(node)&&/termsAndConditions/i.test(node.id));
+  const verify=()=>{
+    assertActive();
+    const reason=verifyOrderDetails(task.order,'review');
+    if(reason)throw Error(reason);
+    const candidates=buttons();
+    if(candidates.length!==1)throw Error('无法唯一确认付款按钮。');
+    return candidates[0];
+  };
+  status('正在核对 Apple 最终订单总额和收卡邮箱…');
+  for(let attempt=0;attempt<40&&!buttons().length;attempt++){assertActive();await sleep(500);}
+  verify();
+  const boxes=terms();
+  if(!boxes.length)throw Error('未找到礼品卡条款。');
+  for(const box of boxes){
+    if(box.checked)continue;
+    box.scrollIntoView({block:'center'});
+    verify();
+    if(!box.isConnected||!enabledEl(box))throw Error('条款控件不可用。');
+    box.click();await pause();
+  }
+  const button=verify();
+  const current=terms();
+  if(!current.length||!current.every(node=>node.checked)||!enabledEl(button))throw Error('条款或付款按钮未就绪。');
+  task.paymentAttempted=true;
+  task.step='observe';
+  persist();
+  paymentInputs.clear();
+  button.click();
 }
 async function observe(){
-  status('请在 Apple 确认条款和最终付款。正在等待官方订单确认；不会自动点击付款。');
+  status('已尝试提交订单，正在等待 Apple 确认。请勿重复付款。');
   for(let i=0;i<120;i++){
     assertActive();const receipt=runDomAction('receipt');
-    if(receipt.orderNumber){const email=task.order.recipient.email,reference=task.order.message;task=null;persist();showTask();clearCard();$('summary').hidden=false;$('summary').textContent=`收卡邮箱：${email}\n校验附言：${reference}`;status('Apple 已确认订单：'+receipt.orderNumber+'。礼品卡送达请查看收卡邮箱。');return;}
+    if(receipt.orderNumber){const email=task.order.recipient.email,reference=task.order.message;clearTimeout(expiryTimer);task=null;discardPayment();persist();showTask();$('summary').hidden=false;$('summary').textContent=`收卡邮箱：${email}\n附言：${reference}`;status('Apple 已确认订单：'+receipt.orderNumber+'。礼品卡送达请查看收卡邮箱。');return;}
     if(receipt.paymentError)throw Error(receipt.paymentError);
     await sleep(2500);
   }
   throw Error('尚未读取到官方订单确认。请核对 Apple 页面与邮箱；不会自动重试付款。');
 }
-let pendingSubmit=null,validating=false;
 const confirmationText=(input,payment)=>{
   const digits=String(payment.number).replace(/\D/g,''),expiry=String(payment.expiry).replace(/\D/g,'');
   return[
     `金额：$${Number(input.amount).toFixed(2)} USD`,
     input.custom?'模式：自定义详细信息':'模式：默认（姓名随机生成，收卡/发送/联系邮箱共用）',
+    input.clearBag?'开始前清空购物袋：是':'开始前清空购物袋：否',
     `收卡人：${input.recipient.name} <${input.recipient.email}>`,
     `发送人：${input.sender.name} <${input.sender.email}>`,
     `联系邮箱：${input.billing.email}`,
-    `附言 / 校验码：${input.message}`,
+    `附言：${input.message}`,
     `持卡人：${input.billing.firstName} ${input.billing.lastName}`,
     `账单地址：${input.billing.street}, ${input.billing.city}, ${input.billing.state} ${input.billing.zip}`,
     `电话：${input.billing.phone}`,
@@ -479,20 +685,24 @@ const confirmationText=(input,payment)=>{
     'CVV：***'
   ].join('\n');
 };
-const hideConfirmation=()=>{pendingSubmit=null;$('confirm-overlay').hidden=true;};
-const showConfirmation=(input,checked,pay)=>{
-  pendingSubmit={input,checked,pay};
-  $('confirm-details').textContent=confirmationText(input,pay.payment);
+const hideConfirmation=()=>{pendingSubmit=null;$('confirm-overlay').hidden=true;$('confirm-details').textContent='';};
+const showConfirmation=(input,checked)=>{
+  pendingSubmit={custom:input.custom,clearBag:input.clearBag,order:checked.order,payment:checked.payment,expires:Date.now()+TTL};
+  setExpiry(pendingSubmit.expires);
+  $('confirm-details').textContent=confirmationText(input,checked.payment);
   $('confirm-overlay').hidden=false;
-  $('confirm-submit').focus();
+  $('cancel-submit').focus();
 };
+for(const id of ['card-number','card-expiry','card-cvv'])$(id).addEventListener('input',()=>{if(!task&&!pendingSubmit)setExpiry(Date.now()+TTL);});
 $('form').onsubmit=async event=>{
   event.preventDefault();if(busy||task||pendingSubmit||validating)return;validating=true;$('start').disabled=true;
+  const revision=formRevision;
   try{
     const input=collect();const checked=validateInput(input);if(checked.errors.length)throw Error(checked.errors.join('\n'));
-    const pay=validatePayment(input.payment);if(pay.errors.length)throw Error(pay.errors.join('\n'));
-    status('正在校验城市、州与 ZIP…');const postal=await verifyPostal(checked.order.billing);if(!postal.valid)throw Error(Object.values(postal.fields).join('\n'));
-    status('请核对确认内容，确认后才会提交。');showConfirmation(input,checked,pay);
+    status('正在校验城市、州与 ZIP…');const postal=await verifyPostal(checked.order.billing);
+    if(revision!==formRevision)return;
+    if(!postal.valid)throw Error(Object.values(postal.fields).join('\n'));
+    status('请核对确认内容，确认后才会提交。');showConfirmation(input,checked);
   }catch(error){status(error.message);}finally{validating=false;$('start').disabled=false;}
 };
 $('cancel-submit').onclick=()=>{
@@ -500,13 +710,20 @@ $('cancel-submit').onclick=()=>{
 };
 $('confirm-submit').onclick=async()=>{
   if(busy||task||!pendingSubmit)return;
-  const {input,checked,pay}=pendingSubmit;hideConfirmation();$('start').disabled=true;
+  if(pendingSubmit.expires<=Date.now()){expireSession();return;}
+  const {custom,clearBag,order}=pendingSubmit;
+  pagePayment=pendingSubmit.payment;hideConfirmation();$('start').disabled=true;
   try{
-    const order=checked.order;order.url='https://www.apple.com/shop/buy-giftcard/giftcard';
-    task={id:crypto.randomUUID(),expires:Date.now()+TTL,custom:input.custom,order,payment:pay.payment,step:'check-bag',paused:false};persist();clearCard();showTask();
-    if(!/^https:\/\/www\.apple\.com\//.test(location.href)){location.assign('https://www.apple.com/shop/buy-giftcard/giftcard');return;}
+    order.url='https://www.apple.com/shop/buy-giftcard/giftcard';
+    task={id:crypto.randomUUID(),expires:Date.now()+TTL,custom,clearBag,order,step:'check-bag',paused:false};
+    cancelled=false;setExpiry(task.expires);clearCard();persist();showTask();
+    if(!/^https:\/\/www\.apple\.com\//.test(location.href)){navigate(order.url);return;}
     await drive();
-  }catch(error){status(error.message);}finally{validating=false;$('start').disabled=false;}
+  }catch(error){
+    discardPayment();
+    if(task){task.paused=true;showTask();persist();}
+    status(error.message);
+  }finally{$('start').disabled=false;}
 };
 $('confirm-overlay').addEventListener('keydown',event=>{if(event.key==='Escape')$('cancel-submit').click();});
 let addressing=false;
@@ -534,11 +751,39 @@ async function autoAddress(force=false){
   }finally{addressing=false;}
 }
 $('retry-address').onclick=()=>{if(!addressing)void autoAddress(true);};
-$('resume').onclick=async()=>{if(busy||!task)return;cancelled=false;if(task.pendingClick&&task.pendingClick.from===location.pathname){status('上次点击结果未知，请在 Apple 页面手动完成跳转后继续。');return;}task.paused=false;persist();showTask();await drive();};
-$('pause').onclick=()=>{cancelled=true;if(task){task.paused=true;persist();showTask();}clearCard();status('已暂停。已发出的网页操作无法撤回，请核对 Apple 页面。');};
-$('clear').onclick=()=>{cancelled=true;task=null;persist();clearCard();$('form').reset();$('billing-state').value='DE';reference();toggleCustom();addressSummary();showTask();status('本标签页任务资料已清除。Apple 购物袋或已提交订单不会被删除。');void autoAddress(true);};
-window.addEventListener('pagehide',clearCard);
-if(task){const o=task.order;$('custom').checked=!!task.custom;toggleCustom();$('amount').value=o.amount;$('email').value=o.recipient.email;if(task.custom){for(const [id,v]of Object.entries({'recipient-name':o.recipient.name,'recipient-email':o.recipient.email,'sender-name':o.sender.name,'sender-email':o.sender.email,'billing-email':o.billing.email,'message':o.message}))$(id).value=v;}for(const [id,v]of Object.entries({'billing-first':o.billing.firstName,'billing-last':o.billing.lastName,'billing-street':o.billing.street,'billing-state':o.billing.state,'billing-zip':o.billing.zip,'billing-city':o.billing.city,'billing-phone':o.billing.phone}))$(id).value=v;tax();addressSummary();$('address-status').textContent='已恢复本次任务的账单地址。';}
-showTask();if(task){if(task.paused)status('任务已暂停，核对 Apple 页面后继续。');else await drive();}else await autoAddress();
+const addressFormVisible=()=>!!visibleNode(['input[autocomplete="address-line1"]','input[data-autom="form-field-addressLine1"]','input[autocomplete="postal-code"]']);
+const updateManualAddress=()=>{$('manual-address').disabled=!addressFormVisible()||busy;};
+const manualBilling=()=>{if(task&&task.order&&task.order.billing)return task.order.billing;const custom=$('custom').checked;return{firstName:value('billing-first'),lastName:value('billing-last'),street:value('billing-street'),city:value('billing-city'),state:value('billing-state'),zip:value('billing-zip'),email:custom?value('billing-email'):value('email'),phone:value('billing-phone')};};
+$('manual-address').onclick=async()=>{
+  if(busy||!addressFormVisible())return;
+  const billing=manualBilling();
+  if(!billing.street||!billing.city||!billing.state||!billing.zip){status('尚未生成免税州地址，请等待自动获取完成后再试。');return;}
+  manualRun=true;busy=true;cancelled=false;
+  try{
+    status('正在手动填入免税州地址…');
+    steps.state={order:{billing}};steps.payment=null;
+    await steps.fillBilling();
+    status('已手动填入免税州地址，请核对后继续。');
+  }catch(error){status('手动填入失败：'+error.message);}
+  finally{manualRun=false;busy=false;updateManualAddress();}
+};
+$('resume').onclick=async()=>{if(busy||!task||task.step==='blocked')return;if(task.expires<=Date.now()){expireSession();return;}cancelled=false;if(task.pendingClick&&task.pendingClick.from===location.pathname){status('上次点击结果未知，请在 Apple 页面手动完成跳转后继续。');return;}task.paused=false;persist();showTask();await drive();};
+$('pause').onclick=()=>{if(!task||task.step==='blocked')return;cancelled=true;task.paused=true;discardPayment();persist();showTask();status('已暂停，银行卡资料已清除。已发出的网页操作无法撤回，请核对 Apple 页面。');};
+$('clear').onclick=()=>{cancelled=true;clearTimeout(expiryTimer);task=null;discardPayment();persist();$('form').reset();$('billing-state').value='DE';reference();toggleCustom();addressSummary();showTask();status('本标签页任务资料已清除。Apple 购物袋或已提交订单不会被删除。');updateManualAddress();void autoAddress(true);};
+window.addEventListener('pagehide',()=>{cancelled=true;clearTimeout(expiryTimer);discardPayment();});
+window.addEventListener('pageshow',event=>{
+  if(!event.persisted)return;
+  for(const control of root.querySelectorAll('button,input,textarea,select'))control.disabled=true;
+  status('已返回历史页面。请在当前订单页核对状态，避免重复提交。');
+});
+if(task){const o=task.order;$('custom').checked=!!task.custom;toggleCustom();$('amount').value=o.amount;$('email').value=o.recipient.email;$('clear-bag').checked=task.clearBag!==false;if(task.custom){for(const [id,v]of Object.entries({'recipient-name':o.recipient.name,'recipient-email':o.recipient.email,'sender-name':o.sender.name,'sender-email':o.sender.email,'billing-email':o.billing.email,'message':o.message}))$(id).value=v;}for(const [id,v]of Object.entries({'billing-first':o.billing.firstName,'billing-last':o.billing.lastName,'billing-street':o.billing.street,'billing-state':o.billing.state,'billing-zip':o.billing.zip,'billing-city':o.billing.city,'billing-phone':o.billing.phone}))$(id).value=v;tax();addressSummary();$('address-status').textContent='已恢复本次任务的账单地址。';}
+updateManualAddress();setInterval(updateManualAddress,800);
+showTask();
+if(task){
+  setExpiry(task.expires);
+  if(task.step==='blocked')status(task.reason||'订单复核失败，已终止提交。');
+  else if(task.paused)status('任务已暂停。银行卡资料已清除，请核对 Apple 页面。');
+  else await drive();
+}else await autoAddress();
 
 })();
